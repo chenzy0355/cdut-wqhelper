@@ -54,8 +54,37 @@
                 .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
     }
 
-    // v3.4：保存全部课程，用于前端本地搜索过滤
+    // v4.0：保存全部课程 & 星标置顶持久化
     var allCourses = [];
+    var PIN_STORAGE_KEY = 'wqt_pinned_courses';
+
+    function loadPinnedSet() {
+        var set = {};
+        try {
+            var arr = JSON.parse(localStorage.getItem(PIN_STORAGE_KEY) || '[]');
+            if (Array.isArray(arr)) {
+                for (var i = 0; i < arr.length; i++) set[String(arr[i])] = true;
+            }
+        } catch (e) {}
+        return set;
+    }
+
+    function savePinnedSet(set) {
+        try {
+            localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify(Object.keys(set)));
+        } catch (e) {}
+    }
+
+    function sortWithPinned(courses, pinnedSet) {
+        var pinned = [];
+        var normal = [];
+        for (var i = 0; i < courses.length; i++) {
+            var cid = courses[i].course_id ? String(courses[i].course_id) : '';
+            if (cid && pinnedSet[cid]) pinned.push(courses[i]);
+            else normal.push(courses[i]);
+        }
+        return pinned.concat(normal);
+    }
 
     // ========== 策略1: DOM 解析（从 .course-item-wrapper / .courseInfo 卡片 + Vue 实例） ==========
     function extractFromCards(doc) {
@@ -379,11 +408,14 @@
     }
 
     // ========== 构建 UI ==========
-    function buildHtml(courses) {
+    function buildHtml(courses, pinnedSet) {
         var tenant = '21';
+        var sorted = sortWithPinned(courses, pinnedSet || {});
         var rows = '';
-        for (var i = 0; i < courses.length; i++) {
-            var c = courses[i];
+        for (var i = 0; i < sorted.length; i++) {
+            var c = sorted[i];
+            var cidStr = c.course_id ? String(c.course_id) : '';
+            var isPinned = !!(cidStr && pinnedSet && pinnedSet[cidStr]);
             var idDisplay = c.course_id ? ('ID:' + c.course_id) : '未能获取ID';
             var href = c.course_id
                 ? 'https://classroom.wqxt.cdut.edu.cn/coursedetail?course_id=' + c.course_id + '&tenant_code=' + tenant
@@ -391,9 +423,15 @@
             var btnStyle = c.course_id
                 ? 'padding:5px 16px;cursor:pointer;color:#fff;background:#1890ff;border:none;border-radius:4px;font-size:13px;white-space:nowrap;'
                 : 'padding:5px 16px;color:#bbb;background:#f5f5f5;border:1px solid #d9d9d9;border-radius:4px;font-size:13px;white-space:nowrap;';
+            var starBtn = cidStr
+                ? '<button class="wqt-mc-pin" data-cid="' + escapeHtml(cidStr) + '" title="' + (isPinned ? '取消置顶' : '置顶课程') + '" ' +
+                  'style="border:none;background:none;cursor:pointer;font-size:17px;padding:0 4px;line-height:1;color:' + (isPinned ? '#faad14' : '#ccc') + ';">' + (isPinned ? '★' : '☆') + '</button>'
+                : '<span style="width:24px;display:inline-block;"></span>';
+            var rowBg = isPinned ? 'background:#fffbe6;' : '';
             rows +=
-                '<div style="display:flex;align-items:center;padding:9px 12px;border-bottom:1px solid #f5f5f5;gap:12px;">' +
-                '<span style="flex:1;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(c.name) + '</span>' +
+                '<div class="wqt-mc-row" data-cid="' + escapeHtml(cidStr) + '" style="display:flex;align-items:center;padding:9px 12px;border-bottom:1px solid #f5f5f5;gap:10px;' + rowBg + '">' +
+                starBtn +
+                '<span style="flex:1;font-weight:' + (isPinned ? '600' : '500') + ';overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(c.name) + '</span>' +
                 '<span style="font-size:11px;color:' + (c.course_id ? '#999' : '#ff7875') + ';white-space:nowrap;">' + idDisplay + '</span>' +
                 (c.course_id
                     ? '<a href="' + href + '" target="_blank" style="' + btnStyle + '">进入课程</a>'
@@ -406,6 +444,52 @@
     function showCourses(courses) {
         allCourses = courses;
         var hasId = courses.filter(function(c) { return !!c.course_id; }).length;
+        var pinnedSet = loadPinnedSet();
+
+        function countPinned() {
+            var n = 0;
+            for (var i = 0; i < allCourses.length; i++) {
+                var cid = allCourses[i].course_id ? String(allCourses[i].course_id) : '';
+                if (cid && pinnedSet[cid]) n++;
+            }
+            return n;
+        }
+
+        function renderFiltered() {
+            var searchEl = document.getElementById('wqt-mc-search');
+            var listEl = document.getElementById('wqt-mc-list');
+            var footerInfo = document.getElementById('wqt-mc-footer-info');
+            if (!listEl) return;
+            var kw = searchEl ? searchEl.value.trim().toLowerCase() : '';
+            var filtered = allCourses.filter(function(c) {
+                if (!kw) return true;
+                var name = (c.name || '').toLowerCase();
+                var title = (c.title || '').toLowerCase();
+                var teacher = (c.teacher || '').toLowerCase();
+                var id = String(c.course_id || '');
+                return name.indexOf(kw) !== -1 ||
+                       title.indexOf(kw) !== -1 ||
+                       teacher.indexOf(kw) !== -1 ||
+                       id.indexOf(kw) !== -1;
+            });
+            listEl.innerHTML = buildHtml(filtered, pinnedSet);
+            var pinBtns = listEl.querySelectorAll('.wqt-mc-pin');
+            for (var p = 0; p < pinBtns.length; p++) {
+                pinBtns[p].onclick = function(e) {
+                    e.stopPropagation();
+                    var cid = this.getAttribute('data-cid');
+                    if (!cid) return;
+                    if (pinnedSet[cid]) delete pinnedSet[cid];
+                    else pinnedSet[cid] = true;
+                    savePinnedSet(pinnedSet);
+                    renderFiltered();
+                };
+            }
+            if (footerInfo) {
+                var pinCount = countPinned();
+                footerInfo.textContent = '有效: ' + hasId + '/' + allCourses.length + (pinCount > 0 ? ' · 已置顶 ' + pinCount + ' 门' : '');
+            }
+        }
 
         content.innerHTML =
             '<div style="font-weight:bold;margin-bottom:8px;">📚 共 ' + courses.length + ' 门课程</div>' +
@@ -414,15 +498,15 @@
             '    style="width:100%;box-sizing:border-box;padding:8px 12px;border:1px solid #d9d9d9;' +
             '    border-radius:6px;font-size:13px;outline:none;transition:border-color 0.2s;" />' +
             '</div>' +
-            '<div id="wqt-mc-list" style="max-height:420px;overflow-y:auto;">' + buildHtml(courses) + '</div>';
+            '<div id="wqt-mc-list" style="max-height:420px;overflow-y:auto;"></div>';
 
         footer.innerHTML =
-            '<span style="flex:1;font-size:13px;color:#999;">有效: ' + hasId + '/' + courses.length + '</span>' +
+            '<span id="wqt-mc-footer-info" style="flex:1;font-size:13px;color:#999;">有效: ' + hasId + '/' + courses.length + '</span>' +
             '<button onclick="document.getElementById(\'wqt-mc-close\').click()" style="padding:6px 16px;cursor:pointer;color:#666;background:#f5f5f5;border:1px solid #d9d9d9;border-radius:4px;">关闭</button>';
 
-        
+        renderFiltered();
+
         var searchInput = document.getElementById('wqt-mc-search');
-        var listBox = document.getElementById('wqt-mc-list');
         if (searchInput) {
             searchInput.addEventListener('focus', function() {
                 searchInput.style.borderColor = '#1890ff';
@@ -432,22 +516,7 @@
                 searchInput.style.borderColor = '#d9d9d9';
                 searchInput.style.boxShadow = 'none';
             });
-            searchInput.addEventListener('input', function() {
-                var kw = searchInput.value.trim().toLowerCase();
-                var filtered = allCourses.filter(function(c) {
-                    if (!kw) return true;
-                    var name = (c.name || '').toLowerCase();
-                    var title = (c.title || '').toLowerCase();
-                    var teacher = (c.teacher || '').toLowerCase();
-                    var id = String(c.course_id || '');
-                    return name.indexOf(kw) !== -1 ||
-                           title.indexOf(kw) !== -1 ||
-                           teacher.indexOf(kw) !== -1 ||
-                           id.indexOf(kw) !== -1;
-                });
-                listBox.innerHTML = buildHtml(filtered);
-            });
-            
+            searchInput.addEventListener('input', renderFiltered);
             searchInput.focus();
         }
     }

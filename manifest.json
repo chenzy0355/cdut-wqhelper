@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "cdut-wqhelper",
-  "version": "3.1.0",
-  "description": "成都理工大学问渠学堂助手 — 课件PPT导出/视频直链提取/课堂笔记提取/课程列表",
+  "version": "4.0.0",
+  "description": "成都理工大学问渠学堂助手 — 课件PPT去重导出/视频直链与M3U/纯API笔记与SRT字幕/课程置顶",
   "author": "chenzy0355@gmail.com",
   "permissions": [
     "activeTab",

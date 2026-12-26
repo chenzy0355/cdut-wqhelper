@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.state*.json
+*.pdf
+*.mp4
+*.srt
+*.m3u
+*.log

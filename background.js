@@ -14,7 +14,7 @@ chrome.action.onClicked.addListener((tab) => {
     });
     chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['disclaimer.js', 'jspdf.umd.min.js', 'popup.js'],
+      files: ['disclaimer.js', 'jspdf.umd.min.js', 'utils.js', 'ppt.js', 'video.js', 'notes.js', 'popup.js'],
       world: 'MAIN'
     });
   } else {
