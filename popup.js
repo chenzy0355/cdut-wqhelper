@@ -375,32 +375,153 @@
     
     
     
-    function fetchPptUrlsByApi(subId) {
+    function normalizeWqxtUrl(url) {
+        if (!url || typeof url !== 'string') return '';
+        var u = url.trim();
+        if (u.indexOf('http://') === 0 && u.indexOf('wqxt.cdut.edu.cn') !== -1) {
+            return 'https://' + u.slice(7);
+        }
+        return u;
+    }
+
+    function sendBridgeMessage(action, payload, timeoutMs) {
         return new Promise(function(resolve) {
-            var api = '/pptnote/v1/schedule/search-ppt?sub_id=' + subId + '&per_page=999';
-            fetch(api, { credentials: 'include' })
-                .then(function(r) { return r.json(); })
-                .then(function(data) {
-                    var list = data && data.list ? data.list : [];
-                    
-                    list.sort(function(a, b) {
-                        return (a.created_sec || 0) - (b.created_sec || 0);
-                    });
-                    var urls = [];
-                    for (var i = 0; i < list.length; i++) {
-                        try {
-                            var content = JSON.parse(list[i].content || '{}');
-                            var u = content.pptimgurl;  
-                            if (u) urls.push(u);
-                        } catch (e) {}
-                    }
-                    resolve(urls);
-                })
-                .catch(function(e) {
-                    console.warn('[wqxt] search-ppt API 失败，回退 DOM 提取:', e);
-                    resolve(null); 
-                });
+            var reqId = 'wqt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+            var settled = false;
+            function finish(res) {
+                if (settled) return;
+                settled = true;
+                window.removeEventListener('message', onMsg);
+                clearTimeout(timer);
+                resolve(res);
+            }
+            function onMsg(event) {
+                if (event.source !== window || !event.data || event.data.source !== 'wqt-bridge') return;
+                if (event.data.reqId !== reqId) return;
+                finish({ success: !!event.data.success, error: event.data.error || '' });
+            }
+            var timer = setTimeout(function() {
+                finish({ success: false, error: 'bridge-timeout' });
+            }, timeoutMs || 2500);
+
+            window.addEventListener('message', onMsg);
+            var msg = { source: 'wqt-main', action: action, reqId: reqId };
+            for (var k in payload) {
+                if (payload.hasOwnProperty(k)) msg[k] = payload[k];
+            }
+            window.postMessage(msg, '*');
         });
+    }
+
+    function downloadUrlDirect(url, filename) {
+        sendBridgeMessage('download-url', {
+            url: url,
+            filename: filename || '视频.mp4',
+            saveAs: true
+        }, 2500).then(function(res) {
+            if (!res || !res.success) {
+                window.open(url, '_blank');
+            }
+        });
+    }
+
+    function copyTextToClipboard(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(text).then(function() {
+                return true;
+            }).catch(function() {
+                return fallbackCopyText(text);
+            });
+        }
+        return Promise.resolve(fallbackCopyText(text));
+    }
+
+    function fallbackCopyText(text) {
+        try {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+            document.body.appendChild(ta);
+            ta.select();
+            var ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            return !!ok;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function fetchPptUrlsByApi(subId) {
+        return (async function() {
+            var perPage = 100;
+            var maxPages = 50;
+            var allItems = [];
+            var seenItemKey = {};
+            var total = 0;
+
+            try {
+                for (var page = 1; page <= maxPages; page++) {
+                    var api = '/pptnote/v1/schedule/search-ppt?sub_id=' + subId + '&page=' + page + '&per_page=' + perPage;
+                    var resp = null;
+                    for (var attempt = 0; attempt < 2; attempt++) {
+                        resp = await fetch(api, { credentials: 'include' });
+                        if (resp.ok) break;
+                        await sleep(300);
+                    }
+                    if (!resp || !resp.ok) {
+                        if (page === 1) return null;
+                        break;
+                    }
+                    var data = await resp.json();
+                    var list = (data && Array.isArray(data.list)) ? data.list : [];
+                    if (data && data.total !== undefined && data.total !== null) {
+                        var parsedTotal = parseInt(data.total, 10);
+                        if (!isNaN(parsedTotal) && parsedTotal > total) total = parsedTotal;
+                    }
+                    if (list.length === 0) break;
+
+                    var addedThisPage = 0;
+                    for (var i = 0; i < list.length; i++) {
+                        var item = list[i];
+                        var itemKey = item.id !== undefined && item.id !== null
+                            ? 'id:' + item.id
+                            : 'raw:' + (item.created_sec || 0) + ':' + (item.content || '');
+                        if (!seenItemKey[itemKey]) {
+                            seenItemKey[itemKey] = true;
+                            allItems.push(item);
+                            addedThisPage++;
+                        }
+                    }
+
+                    if (list.length < perPage) break;
+                    if (total > 0 && allItems.length >= total) break;
+                    if (addedThisPage === 0) break;
+                }
+
+                allItems.sort(function(a, b) {
+                    var secDiff = (Number(a.created_sec) || 0) - (Number(b.created_sec) || 0);
+                    if (secDiff !== 0) return secDiff;
+                    return (Number(a.id) || 0) - (Number(b.id) || 0);
+                });
+
+                var urls = [];
+                var seenUrl = {};
+                for (var j = 0; j < allItems.length; j++) {
+                    try {
+                        var content = JSON.parse(allItems[j].content || '{}');
+                        var u = normalizeWqxtUrl(content.pptimgurl);
+                        if (u && !seenUrl[u]) {
+                            seenUrl[u] = true;
+                            urls.push(u);
+                        }
+                    } catch (e) {}
+                }
+                return urls;
+            } catch (e) {
+                console.warn('[wqxt] search-ppt API 失败，回退 DOM 提取:', e);
+                return null;
+            }
+        })();
     }
 
     
@@ -464,11 +585,12 @@
             var pendingIdx = [];  
             urls.forEach(function(u, i) { if (u) pendingIdx.push(i); });
 
-            var concurrency = 24;       
-            var maxTotalMs = 45000;     
+            var concurrency = 24;
+            var maxTotalMs = Math.max(120000, urls.length * 1500);
             var startTime = Date.now();
-            var round = 0;
-            var failCount = {};         
+            var failCount = {};
+            var failRounds = 0;
+            var stallRounds = 0;
 
             function runRound() {
                 if (pendingIdx.length === 0) { resolve(result); return; }
@@ -476,6 +598,7 @@
 
                 var batch = pendingIdx.splice(0, concurrency);
                 var done = 0;
+                var succeededInBatch = 0;
                 var stillPending = [];
 
                 batch.forEach(function(idx) {
@@ -484,28 +607,39 @@
                     dlPromise.then(function(data) {
                         if (data) {
                             result[idx] = data;
+                            succeededInBatch++;
                         } else {
-                            
                             failCount[idx] = (failCount[idx] || 0) + 1;
                             if (failCount[idx] <= 3) {
-                                stillPending.push(idx);  
+                                stillPending.push(idx);
                             }
                         }
                         done++;
                         if (done >= batch.length) {
                             pendingIdx = pendingIdx.concat(stillPending);
-                            round++;
+                            if (succeededInBatch === 0 && stillPending.length > 0) {
+                                stallRounds++;
+                            } else {
+                                stallRounds = 0;
+                            }
 
                             if (onProgress) {
                                 var okCount = result.filter(function(x) { return !!x; }).length;
                                 onProgress(okCount, pendingIdx.length);
                             }
 
-                            if (pendingIdx.length === 0 || Date.now() - startTime >= maxTotalMs) {
+                            if (pendingIdx.length === 0 || Date.now() - startTime >= maxTotalMs || stallRounds >= 4) {
                                 resolve(result);
                                 return;
                             }
-                            var delay = Math.min(1000 + round * 500, 4000);
+
+                            var delay;
+                            if (stillPending.length === 0) {
+                                delay = 150;
+                            } else {
+                                failRounds++;
+                                delay = Math.min(800 + failRounds * 400, 3000);
+                            }
                             setTimeout(runRound, delay);
                         }
                     });
@@ -545,12 +679,12 @@
                 } catch (e) { finish(null); }
             };
             img.onerror = function() { finish(null); };
-            img.src = url;
+            img.src = normalizeWqxtUrl(url);
         });
     }
 
     
-    async function generatePdfBlob(imageUrls, onProgress) {
+    async function generatePdfResult(imageUrls, onProgress) {
         if (!window.jspdf) { alert('PDF 库未加载，请刷新页面重试。'); return null; }
         var jsPDF = window.jspdf.jsPDF;
         var doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: [256, 144] });
@@ -567,7 +701,13 @@
             added++;
         }
 
-        return doc.output('blob');
+        if (added === 0) return { blob: null, added: 0, total: imageUrls.length };
+        return { blob: doc.output('blob'), added: added, total: imageUrls.length };
+    }
+
+    async function generatePdfBlob(imageUrls, onProgress) {
+        var res = await generatePdfResult(imageUrls, onProgress);
+        return res ? res.blob : null;
     }
 
     
@@ -580,52 +720,30 @@
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-        setTimeout(function() { URL.revokeObjectURL(url); }, 2000);
+        setTimeout(function() { URL.revokeObjectURL(url); }, 10000);
     }
 
-    
+    var MAX_IPC_BLOB_BYTES = 35 * 1024 * 1024;
+
     function triggerDownload(pdfBlob, filename) {
+        if (pdfBlob.size > MAX_IPC_BLOB_BYTES) {
+            fallbackDownload(pdfBlob, filename);
+            return;
+        }
         var reader = new FileReader();
         reader.onload = function() {
             var dataUrl = reader.result;
-            var resolved = false;
-
-            
-            var fallbackTimer = setTimeout(function() {
-                if (resolved) return;
-                resolved = true;
-                fallbackDownload(pdfBlob, filename);
-            }, 2000);
-
-            try {
-                chrome.runtime.sendMessage({
-                    action: 'download-pdf',
-                    dataUrl: dataUrl,
-                    filename: filename
-                }, function(response) {
-                    if (resolved) return;
-                    clearTimeout(fallbackTimer);
-                    resolved = true;
-
-                    if (chrome.runtime.lastError) {
-                        
-                        fallbackDownload(pdfBlob, filename);
-                    } else if (response && response.success) {
-                        
-                        
-                    } else {
-                        
-                        fallbackDownload(pdfBlob, filename);
-                    }
-                });
-            } catch(e) {
-                
-                if (!resolved) {
-                    clearTimeout(fallbackTimer);
-                    resolved = true;
+            sendBridgeMessage('download-pdf', {
+                dataUrl: dataUrl,
+                filename: filename
+            }, 2000).then(function(res) {
+                if (!res || !res.success) {
                     fallbackDownload(pdfBlob, filename);
                 }
-            }
+            });
+        };
+        reader.onerror = function() {
+            fallbackDownload(pdfBlob, filename);
         };
         reader.readAsDataURL(pdfBlob);
     }
@@ -633,26 +751,27 @@
     
     function triggerDownloadAsync(pdfBlob, filename) {
         return new Promise(function(resolve) {
+            if (pdfBlob.size > MAX_IPC_BLOB_BYTES) {
+                fallbackDownload(pdfBlob, filename);
+                setTimeout(resolve, 2000);
+                return;
+            }
             var reader = new FileReader();
             reader.onload = function() {
                 var dataUrl = reader.result;
-                try {
-                    chrome.runtime.sendMessage({
-                        action: 'download-pdf',
-                        dataUrl: dataUrl,
-                        filename: filename
-                    }, function(response) {
-                        
-                        setTimeout(resolve, 1500);
-                    });
-                } catch(e) {
-                    
-                    fallbackDownload(pdfBlob, filename);
-                    setTimeout(resolve, 2000);
-                }
+                sendBridgeMessage('download-pdf', {
+                    dataUrl: dataUrl,
+                    filename: filename
+                }, 2000).then(function(res) {
+                    if (!res || !res.success) {
+                        fallbackDownload(pdfBlob, filename);
+                    }
+                    setTimeout(resolve, 1500);
+                });
             };
             reader.onerror = function() {
-                resolve(); 
+                fallbackDownload(pdfBlob, filename);
+                setTimeout(resolve, 1500);
             };
             reader.readAsDataURL(pdfBlob);
         });
@@ -666,22 +785,26 @@
             '<span style="font-size:12px;color:#999;">请稍候</span>'
         );
 
-        var blob = await generatePdfBlob(imageUrls, function(readyCount, pendingCount) {
-            var done = total - pendingCount;
+        var pdfRes = await generatePdfResult(imageUrls, function(readyCount, pendingCount) {
             setFooter(
-                '<span style="flex:1;font-size:13px;color:#faad14;">⏳ 已下载 ' + done + '/' + total +
-                ' 页' + (pendingCount > 0 ? '（' + pendingCount + ' 页等待中…）' : '') + '</span>'
+                '<span style="flex:1;font-size:13px;color:#faad14;">⏳ 已下载 ' + readyCount + '/' + total +
+                ' 页' + (pendingCount > 0 ? '（剩余 ' + pendingCount + ' 页…）' : '') + '</span>'
             );
         });
 
-        if (!blob) {
+        if (!pdfRes || !pdfRes.blob) {
             setFooter('<span style="flex:1;font-size:13px;color:#ff4d4f;">❌ PDF 生成失败</span>');
             return;
         }
 
-        triggerDownload(blob, filename);
+        triggerDownload(pdfRes.blob, filename);
+        var failedCount = pdfRes.total - pdfRes.added;
+        var summaryText = failedCount > 0
+            ? '✅ 已下载 (' + pdfRes.added + '/' + pdfRes.total + ' 页，' + failedCount + ' 页加载失败): '
+            : '✅ 已下载 (' + pdfRes.added + ' 页): ';
         setFooter(
-            '<span style="flex:1;font-size:13px;color:#52c41a;">✅ 已下载: ' + escapeHtml(filename) + '</span>'
+            '<span style="flex:1;font-size:13px;color:' + (failedCount > 0 ? '#fa8c16' : '#52c41a') + ';">' +
+            summaryText + escapeHtml(filename) + '</span>'
         );
     }
 
@@ -738,6 +861,778 @@
     
 
     
+    // ====================================================================
+    //  视频直链提取模块（支持 OPEN_PLAY_AUTH 签名鉴权）
+    // ====================================================================
+
+    function wqtMd5(str) {
+        function rotateLeft(lValue, iShiftBits) {
+            return (lValue << iShiftBits) | (lValue >>> (32 - iShiftBits));
+        }
+        function addUnsigned(lX, lY) {
+            var lX8 = lX & 0x80000000;
+            var lY8 = lY & 0x80000000;
+            var lX4 = lX & 0x40000000;
+            var lY4 = lY & 0x40000000;
+            var lResult = (lX & 0x3FFFFFFF) + (lY & 0x3FFFFFFF);
+            if (lX4 & lY4) return lResult ^ 0x80000000 ^ lX8 ^ lY8;
+            if (lX4 | lY4) {
+                if (lResult & 0x40000000) return lResult ^ 0xC0000000 ^ lX8 ^ lY8;
+                return lResult ^ 0x40000000 ^ lX8 ^ lY8;
+            }
+            return lResult ^ lX8 ^ lY8;
+        }
+        function F(x, y, z) { return (x & y) | ((~x) & z); }
+        function G(x, y, z) { return (x & z) | (y & (~z)); }
+        function H(x, y, z) { return x ^ y ^ z; }
+        function I(x, y, z) { return y ^ (x | (~z)); }
+        function FF(a, b, c, d, x, s, ac) { a = addUnsigned(a, addUnsigned(addUnsigned(F(b, c, d), x), ac)); return addUnsigned(rotateLeft(a, s), b); }
+        function GG(a, b, c, d, x, s, ac) { a = addUnsigned(a, addUnsigned(addUnsigned(G(b, c, d), x), ac)); return addUnsigned(rotateLeft(a, s), b); }
+        function HH(a, b, c, d, x, s, ac) { a = addUnsigned(a, addUnsigned(addUnsigned(H(b, c, d), x), ac)); return addUnsigned(rotateLeft(a, s), b); }
+        function II(a, b, c, d, x, s, ac) { a = addUnsigned(a, addUnsigned(addUnsigned(I(b, c, d), x), ac)); return addUnsigned(rotateLeft(a, s), b); }
+        function utf8Encode(input) {
+            return unescape(encodeURIComponent(String(input)));
+        }
+        function convertToWordArray(s) {
+            var lMessageLength = s.length;
+            var lNumberOfWordsTemp1 = lMessageLength + 8;
+            var lNumberOfWordsTemp2 = (lNumberOfWordsTemp1 - (lNumberOfWordsTemp1 % 64)) / 64;
+            var lNumberOfWords = (lNumberOfWordsTemp2 + 1) * 16;
+            var lWordArray = new Array(lNumberOfWords - 1);
+            var lBytePosition = 0;
+            var lByteCount = 0;
+            while (lByteCount < lMessageLength) {
+                var lWordCount = (lByteCount - (lByteCount % 4)) / 4;
+                lBytePosition = (lByteCount % 4) * 8;
+                lWordArray[lWordCount] = (lWordArray[lWordCount] || 0) | (s.charCodeAt(lByteCount) << lBytePosition);
+                lByteCount++;
+            }
+            var lWordCount2 = (lByteCount - (lByteCount % 4)) / 4;
+            lBytePosition = (lByteCount % 4) * 8;
+            lWordArray[lWordCount2] = (lWordArray[lWordCount2] || 0) | (0x80 << lBytePosition);
+            lWordArray[lNumberOfWords - 2] = lMessageLength << 3;
+            lWordArray[lNumberOfWords - 1] = lMessageLength >>> 29;
+            return lWordArray;
+        }
+        function wordToHex(lValue) {
+            var hex = '';
+            for (var lCount = 0; lCount <= 3; lCount++) {
+                var lByte = (lValue >>> (lCount * 8)) & 255;
+                var tmp = '0' + lByte.toString(16);
+                hex += tmp.substr(tmp.length - 2, 2);
+            }
+            return hex;
+        }
+
+        var x = convertToWordArray(utf8Encode(str));
+        var a = 0x67452301, b = 0xEFCDAB89, c = 0x98BADCFE, d = 0x10325476;
+        for (var k = 0; k < x.length; k += 16) {
+            var AA = a, BB = b, CC = c, DD = d;
+            a = FF(a, b, c, d, x[k + 0] || 0, 7, 0xD76AA478);  d = FF(d, a, b, c, x[k + 1] || 0, 12, 0xE8C7B756);
+            c = FF(c, d, a, b, x[k + 2] || 0, 17, 0x242070DB); b = FF(b, c, d, a, x[k + 3] || 0, 22, 0xC1BDCEEE);
+            a = FF(a, b, c, d, x[k + 4] || 0, 7, 0xF57C0FAF);  d = FF(d, a, b, c, x[k + 5] || 0, 12, 0x4787C62A);
+            c = FF(c, d, a, b, x[k + 6] || 0, 17, 0xA8304613); b = FF(b, c, d, a, x[k + 7] || 0, 22, 0xFD469501);
+            a = FF(a, b, c, d, x[k + 8] || 0, 7, 0x698098D8);  d = FF(d, a, b, c, x[k + 9] || 0, 12, 0x8B44F7AF);
+            c = FF(c, d, a, b, x[k + 10] || 0, 17, 0xFFFF5BB1); b = FF(b, c, d, a, x[k + 11] || 0, 22, 0x895CD7BE);
+            a = FF(a, b, c, d, x[k + 12] || 0, 7, 0x6B901122); d = FF(d, a, b, c, x[k + 13] || 0, 12, 0xFD987193);
+            c = FF(c, d, a, b, x[k + 14] || 0, 17, 0xA679438E); b = FF(b, c, d, a, x[k + 15] || 0, 22, 0x49B40821);
+
+            a = GG(a, b, c, d, x[k + 1] || 0, 5, 0xF61E2562);  d = GG(d, a, b, c, x[k + 6] || 0, 9, 0xC040B340);
+            c = GG(c, d, a, b, x[k + 11] || 0, 14, 0x265E5A51); b = GG(b, c, d, a, x[k + 0] || 0, 20, 0xE9B6C7AA);
+            a = GG(a, b, c, d, x[k + 5] || 0, 5, 0xD62F105D);  d = GG(d, a, b, c, x[k + 10] || 0, 9, 0x02441453);
+            c = GG(c, d, a, b, x[k + 15] || 0, 14, 0xD8A1E681); b = GG(b, c, d, a, x[k + 4] || 0, 20, 0xE7D3FBC8);
+            a = GG(a, b, c, d, x[k + 9] || 0, 5, 0x21E1CDE6);  d = GG(d, a, b, c, x[k + 14] || 0, 9, 0xC33707D6);
+            c = GG(c, d, a, b, x[k + 3] || 0, 14, 0xF4D50D87); b = GG(b, c, d, a, x[k + 8] || 0, 20, 0x455A14ED);
+            a = GG(a, b, c, d, x[k + 13] || 0, 5, 0xA9E3E905); d = GG(d, a, b, c, x[k + 2] || 0, 9, 0xFCEFA3F8);
+            c = GG(c, d, a, b, x[k + 7] || 0, 14, 0x676F02D9); b = GG(b, c, d, a, x[k + 12] || 0, 20, 0x8D2A4C8A);
+
+            a = HH(a, b, c, d, x[k + 5] || 0, 4, 0xFFFA3942);  d = HH(d, a, b, c, x[k + 8] || 0, 11, 0x8771F681);
+            c = HH(c, d, a, b, x[k + 11] || 0, 16, 0x6D9D6122); b = HH(b, c, d, a, x[k + 14] || 0, 23, 0xFDE5380C);
+            a = HH(a, b, c, d, x[k + 1] || 0, 4, 0xA4BEEA44);  d = HH(d, a, b, c, x[k + 4] || 0, 11, 0x4BDECFA9);
+            c = HH(c, d, a, b, x[k + 7] || 0, 16, 0xF6BB4B60); b = HH(b, c, d, a, x[k + 10] || 0, 23, 0xBEBFBC70);
+            a = HH(a, b, c, d, x[k + 13] || 0, 4, 0x289B7EC6); d = HH(d, a, b, c, x[k + 0] || 0, 11, 0xEAA127FA);
+            c = HH(c, d, a, b, x[k + 3] || 0, 16, 0xD4EF3085); b = HH(b, c, d, a, x[k + 6] || 0, 23, 0x04881D05);
+            a = HH(a, b, c, d, x[k + 9] || 0, 4, 0xD9D4D039);  d = HH(d, a, b, c, x[k + 12] || 0, 11, 0xE6DB99E5);
+            c = HH(c, d, a, b, x[k + 15] || 0, 16, 0x1FA27CF8); b = HH(b, c, d, a, x[k + 2] || 0, 23, 0xC4AC5665);
+
+            a = II(a, b, c, d, x[k + 0] || 0, 6, 0xF4292244);  d = II(d, a, b, c, x[k + 7] || 0, 10, 0x432AFF97);
+            c = II(c, d, a, b, x[k + 14] || 0, 15, 0xAB9423A7); b = II(b, c, d, a, x[k + 5] || 0, 21, 0xFC93A039);
+            a = II(a, b, c, d, x[k + 12] || 0, 6, 0x655B59C3); d = II(d, a, b, c, x[k + 3] || 0, 10, 0x8F0CCC92);
+            c = II(c, d, a, b, x[k + 10] || 0, 15, 0xFFEFF47D); b = II(b, c, d, a, x[k + 1] || 0, 21, 0x85845DD1);
+            a = II(a, b, c, d, x[k + 8] || 0, 6, 0x6FA87E4F);  d = II(d, a, b, c, x[k + 15] || 0, 10, 0xFE2CE6E0);
+            c = II(c, d, a, b, x[k + 6] || 0, 15, 0xA3014314); b = II(b, c, d, a, x[k + 13] || 0, 21, 0x4E0811A1);
+            a = II(a, b, c, d, x[k + 4] || 0, 6, 0xF7537E82);  d = II(d, a, b, c, x[k + 11] || 0, 10, 0xBD3AF235);
+            c = II(c, d, a, b, x[k + 2] || 0, 15, 0x2AD7D2BB); b = II(b, c, d, a, x[k + 9] || 0, 21, 0xEB86D391);
+
+            a = addUnsigned(a, AA); b = addUnsigned(b, BB); c = addUnsigned(c, CC); d = addUnsigned(d, DD);
+        }
+        return (wordToHex(a) + wordToHex(b) + wordToHex(c) + wordToHex(d)).toLowerCase();
+    }
+
+    function getPlayAuthUserInfo() {
+        try {
+            var appEl = document.querySelector('#app');
+            if (appEl && appEl.__vue__ && appEl.__vue__.$store && appEl.__vue__.$store.state) {
+                var ui = appEl.__vue__.$store.state.userinfo;
+                if (ui && ui.id) {
+                    return { id: String(ui.id), tenant_id: String(ui.tenant_id || tenantCode || '21'), phone: String(ui.phone || '') };
+                }
+            }
+        } catch (e) {}
+
+        try {
+            var allEls = document.querySelectorAll('*');
+            for (var i = 0; i < allEls.length; i++) {
+                var vm = allEls[i].__vue__;
+                if (!vm) continue;
+                var candidate = (vm.$store && vm.$store.state && vm.$store.state.userinfo) || vm.userinfo;
+                if (candidate && candidate.id) {
+                    return {
+                        id: String(candidate.id),
+                        tenant_id: String(candidate.tenant_id || tenantCode || '21'),
+                        phone: String(candidate.phone || '')
+                    };
+                }
+            }
+        } catch (e) {}
+
+        return null;
+    }
+
+    function signVideoUrl(rawUrl, userInfo) {
+        var u = normalizeWqxtUrl(rawUrl);
+        if (!u) return '';
+        if (/[?&]t=/.test(u)) return u;
+        var needAuth = window.CONFIG ? (window.CONFIG.OPEN_PLAY_AUTH !== false) : true;
+        if (!needAuth) return u;
+        if (!userInfo || !userInfo.id) return u;
+        try {
+            var parsed = new URL(u);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return u;
+            if (parsed.searchParams.has('auth_key')) return u;
+            var ts = Math.floor(Date.now() / 1000) - 5;
+            var uid = String(userInfo.id);
+            var tid = String(userInfo.tenant_id || tenantCode || '21');
+            var revPhone = String(userInfo.phone || '').split('').reverse().join('');
+            var sig = wqtMd5(parsed.pathname + uid + tid + revPhone + ts);
+            return u + (u.indexOf('?') !== -1 ? '&' : '?') + 't=' + uid + '-' + ts + '-' + sig;
+        } catch (e) {
+            return u;
+        }
+    }
+
+    function formatVideoDuration(sec) {
+        var n = parseInt(sec, 10);
+        if (!n || n <= 0) return '';
+        var h = Math.floor(n / 3600);
+        var m = Math.floor((n % 3600) / 60);
+        var s = n % 60;
+        var hh = h > 0 ? (h < 10 ? '0' + h : '' + h) + ':' : '';
+        var mm = (m < 10 ? '0' + m : '' + m) + ':';
+        var ss = s < 10 ? '0' + s : '' + s;
+        return hh + mm + ss;
+    }
+
+    function detectVideoFormat(url) {
+        var clean = String(url || '').split('?')[0].toLowerCase();
+        if (/\.mp4$/.test(clean)) return 'MP4';
+        if (/\.m3u8$/.test(clean)) return 'M3U8';
+        if (/\.flv$/.test(clean)) return 'FLV';
+        if (/^rtmp:\/\//.test(clean)) return 'RTMP';
+        return 'VIDEO';
+    }
+
+    function makeVideoFilename(courseTitle, lessonTitle, streamLabel, ext, multiCount) {
+        var base = '';
+        var c = (courseTitle || extractCourseName() || '').replace(/[_\-]\s*问渠学堂.*$/, '').trim();
+        var l = (lessonTitle || '').replace(/回放\s*/g, '').replace(/[_\-]\s*问渠学堂.*$/, '').trim();
+        if (c && l && l.indexOf(c) !== 0 && c !== '课件') base = c + '_' + l;
+        else base = l || c || '课程视频';
+        if (multiCount > 1 && streamLabel) {
+            base += '_' + streamLabel.replace(/\s+/g, '');
+        }
+        base = base.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').substring(0, 110);
+        var fileExt = (ext || 'mp4').toLowerCase();
+        if (fileExt === 'video') fileExt = 'mp4';
+        return base + '.' + fileExt;
+    }
+
+    function extractStreamsFromSubInfo(data, userInfo) {
+        var streams = [];
+        var seenKey = {};
+
+        function addStream(rawUrl, label, isLive) {
+            if (!rawUrl || typeof rawUrl !== 'string') return;
+            var normalized = normalizeWqxtUrl(rawUrl);
+            if (!/^https?:\/\//i.test(normalized)) return;
+            var baseNoQuery = normalized.split('?')[0];
+            var fileName = baseNoQuery.split('/').pop() || baseNoQuery;
+            // 同一个 mp4 文件可能同时出现在 resource.wqxt 和 play.wqxt，按文件名去重
+            var dedupKey = (/\.mp4$/i.test(fileName) && fileName.length > 16) ? ('file:' + fileName) : ('url:' + baseNoQuery);
+            if (seenKey[dedupKey]) return;
+            seenKey[dedupKey] = true;
+            var format = detectVideoFormat(normalized);
+            streams.push({
+                label: label || '视频流',
+                format: format,
+                rawUrl: normalized,
+                url: signVideoUrl(normalized, userInfo),
+                isLive: !!isLive
+            });
+        }
+
+        function toArray(val) {
+            if (!val) return [];
+            if (Array.isArray(val)) return val;
+            if (typeof val === 'object') {
+                return Object.keys(val).map(function(k) { return val[k]; });
+            }
+            return [];
+        }
+
+        if (!data || typeof data !== 'object') return streams;
+
+        var content = data.content || {};
+        var sp = content.save_playback || {};
+
+        // 1. 回放主画面（save_playback / playback）
+        if (sp.play_addres_arr && typeof sp.play_addres_arr === 'object') {
+            var rateKeys = Object.keys(sp.play_addres_arr);
+            for (var rk = 0; rk < rateKeys.length; rk++) {
+                addStream(sp.play_addres_arr[rateKeys[rk]], '主画面 (' + rateKeys[rk] + ')', false);
+            }
+        }
+        if (sp.contents) addStream(sp.contents, '教师主画面', false);
+        if (sp.mpc) addStream(sp.mpc, '教师主画面 (MPC)', false);
+        if (sp.pgc) addStream(sp.pgc, '教师主画面 (PGC)', false);
+        if (content.playback && content.playback.url) {
+            addStream(content.playback.url, '教师主画面', false);
+        }
+
+        // 2. video_list（type=3 教师主画面, type=4 学生机位）
+        var vList = toArray(data.video_list);
+        for (var vi = 0; vi < vList.length; vi++) {
+            var vItem = vList[vi];
+            if (!vItem || typeof vItem !== 'object' || !vItem.preview_url) continue;
+            var vType = String(vItem.type || '');
+            var vLabel = vType === '3' ? '教师主画面' : (vType === '4' ? '学生机位' : '视频画面');
+            addStream(vItem.preview_url, vLabel, false);
+        }
+
+        // 3. segment_video_list（教师/学生/PPT 录屏分轨）
+        var segList = toArray(data.segment_video_list);
+        for (var si = 0; si < segList.length; si++) {
+            var seg = segList[si];
+            if (!seg || typeof seg !== 'object') continue;
+            var suffix = segList.length > 1 ? (' #' + (si + 1)) : '';
+            if (seg.teacher_list && seg.teacher_list.preview_url) {
+                addStream(seg.teacher_list.preview_url, '教师主画面' + suffix, false);
+            }
+            if (seg.student_list && seg.student_list.preview_url) {
+                addStream(seg.student_list.preview_url, '学生机位' + suffix, false);
+            }
+            if (seg.ppt_list && seg.ppt_list.preview_url) {
+                addStream(seg.ppt_list.preview_url, 'PPT 录屏画面' + suffix, false);
+            }
+        }
+
+        // 4. relation_data.path（辅画面）
+        if (content.relation_data && content.relation_data.path) {
+            addStream(content.relation_data.path, '辅画面', false);
+        }
+
+        // 5. content.file_list & playurl（通常为 1080P 合成画面）
+        var fileList = toArray(content.file_list);
+        for (var fi = 0; fi < fileList.length; fi++) {
+            var fItem = fileList[fi];
+            if (fItem && fItem.file_name && /\.mp4(\?|$)/i.test(fItem.file_name)) {
+                var is1080 = /1920_1080/i.test(fItem.file_name);
+                addStream(fItem.file_name, is1080 ? '合成画面 (1080P)' : '合成画面', false);
+            }
+        }
+        var playUrls = toArray(data.playurl);
+        for (var pi = 0; pi < playUrls.length; pi++) {
+            if (typeof playUrls[pi] === 'string' && playUrls[pi]) {
+                var is1080p = /1920_1080/i.test(playUrls[pi]);
+                addStream(playUrls[pi], is1080p ? '合成画面 (1080P)' : '播放直链', false);
+            }
+        }
+
+        // 6. 仅当无回放视频时，提取直播流（M3U8 / FLV）
+        if (streams.length === 0 && data.live_url && data.live_url.output) {
+            var out = data.live_url.output;
+            if (typeof out === 'string') {
+                addStream(out, '直播流', true);
+            } else if (typeof out === 'object') {
+                if (out.m3u8) addStream(out.m3u8, '教师直播流 (超清 M3U8)', true);
+                if (out.flv) addStream(out.flv, '教师直播流 (FLV)', true);
+            }
+            var outStu = data.live_url.output_student;
+            if (outStu && typeof outStu === 'object') {
+                if (outStu.m3u8) addStream(outStu.m3u8, '学生机位直播流 (M3U8)', true);
+            }
+        }
+
+        return streams;
+    }
+
+    function extractLiveInfoFromVue(targetSubId) {
+        try {
+            var allEls = document.querySelectorAll('*');
+            for (var i = 0; i < allEls.length; i++) {
+                var vm = allEls[i].__vue__;
+                if (vm && vm.liveInfo && typeof vm.liveInfo === 'object') {
+                    if (!targetSubId || String(vm.liveInfo.sub_id) === String(targetSubId)) {
+                        return vm.liveInfo;
+                    }
+                }
+            }
+        } catch (e) {}
+        return null;
+    }
+
+    function stripVideoAuthParams(url) {
+        try {
+            var parsed = new URL(url);
+            parsed.searchParams.delete('t');
+            parsed.searchParams.delete('clientUUID');
+            return parsed.toString();
+        } catch (e) {
+            return String(url || '')
+                .replace(/([?&])(t|clientUUID)=[^&]*(&|$)/g, '$1')
+                .replace(/[?&]+$/, '');
+        }
+    }
+
+    function extractStreamsFromDom(userInfo) {
+        var streams = [];
+        var seen = {};
+        function pushUrl(raw, label) {
+            if (!raw || typeof raw !== 'string') return;
+            var u = normalizeWqxtUrl(raw);
+            if (!/^https?:\/\//i.test(u)) return;
+            var key = u.split('?')[0];
+            if (seen[key]) return;
+            seen[key] = true;
+            var cleanRaw = stripVideoAuthParams(u);
+            streams.push({
+                label: label || '当前播放视频',
+                format: detectVideoFormat(cleanRaw),
+                rawUrl: cleanRaw,
+                url: signVideoUrl(cleanRaw, userInfo),
+                isLive: detectVideoFormat(cleanRaw) === 'M3U8' || detectVideoFormat(cleanRaw) === 'FLV'
+            });
+        }
+        try {
+            var videos = document.querySelectorAll('video');
+            for (var i = 0; i < videos.length; i++) {
+                var src = videos[i].currentSrc || videos[i].src;
+                if (src && src.indexOf('blob:') !== 0) {
+                    pushUrl(src, i === 0 ? '主播放器视频' : ('辅播放器视频 #' + (i + 1)));
+                }
+            }
+        } catch (e) {}
+        return streams;
+    }
+
+    async function fetchLessonVideos(cId, sId, includeDomFallback) {
+        var userInfo = getPlayAuthUserInfo();
+        var result = {
+            ok: false,
+            msg: '',
+            courseTitle: extractCourseName(),
+            title: '',
+            duration: '',
+            streams: [],
+            userInfo: userInfo
+        };
+
+        function fillFromSubData(d) {
+            if (!d || typeof d !== 'object') return false;
+            result.courseTitle = d.course_title || result.courseTitle;
+            result.title = d.sub_title || result.title;
+            result.duration = formatVideoDuration(d.duration) || result.duration;
+            result.streams = extractStreamsFromSubInfo(d, userInfo);
+            result.ok = result.streams.length > 0;
+            if (!result.ok) {
+                result.msg = String(d.sub_status) === '5' ? '该课节暂无录播视频' : '未检测到可用视频地址';
+            }
+            return result.ok;
+        }
+
+        // 单节播放页优先直接复用页面已加载的 Vue liveInfo（0 延迟且不触发额外请求）
+        if (includeDomFallback) {
+            var vueLiveInfo = extractLiveInfoFromVue(sId);
+            if (vueLiveInfo && fillFromSubData(vueLiveInfo)) {
+                return result;
+            }
+        }
+
+        try {
+            if (cId && sId) {
+                var api = '/courseapi/v3/portal-home-setting/get-sub-info?course_id=' + encodeURIComponent(cId) + '&sub_id=' + encodeURIComponent(sId);
+                var resp = null;
+                for (var attempt = 0; attempt < 3; attempt++) {
+                    resp = await fetch(api, { credentials: 'include' });
+                    if (resp.ok) break;
+                    await sleep(350 * (attempt + 1));
+                }
+                if (resp && resp.ok) {
+                    var json = await resp.json();
+                    if (json && json.code === 0 && json.data) {
+                        fillFromSubData(json.data);
+                    } else if (json && json.msg) {
+                        result.msg = json.msg;
+                    }
+                } else if (resp) {
+                    result.msg = '接口返回 HTTP ' + resp.status;
+                }
+            }
+        } catch (e) {
+            result.msg = '接口请求失败: ' + e.message;
+        }
+
+        if (result.streams.length === 0 && includeDomFallback) {
+            var domStreams = extractStreamsFromDom(userInfo);
+            if (domStreams.length > 0) {
+                result.streams = domStreams;
+                result.ok = true;
+                result.msg = '';
+            }
+        }
+
+        return result;
+    }
+
+    function resignStreams(streams) {
+        var userInfo = getPlayAuthUserInfo();
+        for (var i = 0; i < streams.length; i++) {
+            if (streams[i].rawUrl) {
+                streams[i].url = signVideoUrl(streams[i].rawUrl, userInfo);
+            }
+        }
+        return userInfo;
+    }
+
+    function startSingleVideoExtract() {
+        var curCourseId = courseId || (new URLSearchParams(window.location.search)).get('course_id');
+        var curSubId = subId || (new URLSearchParams(window.location.search)).get('sub_id');
+
+        contentArea.innerHTML =
+            '<div style="text-align:center;padding:30px;color:#722ed1;">' +
+            '<div style="font-size:32px;margin-bottom:8px;">⏳</div>正在提取视频直链...</div>';
+        setFooter(
+            '<span style="flex:1;font-size:13px;color:#999;">获取中...</span>' +
+            '<button id="wqt-video-back-loading" style="padding:6px 14px;cursor:pointer;color:#666;background:#fff;border:1px solid #d9d9d9;border-radius:4px;">返回</button>'
+        );
+        document.getElementById('wqt-video-back-loading').onclick = renderSingleTab;
+
+        fetchLessonVideos(curCourseId, curSubId, true).then(function(res) {
+            renderSingleVideoResult(res);
+        });
+    }
+
+    function renderSingleVideoResult(res) {
+        if (!res || !res.streams || res.streams.length === 0) {
+            contentArea.innerHTML =
+                '<div style="text-align:center;padding:36px 20px;color:#ff4d4f;">' +
+                '<div style="font-size:36px;margin-bottom:10px;">🎬</div>' +
+                '<p style="font-size:15px;margin-bottom:6px;">未获取到视频直链</p>' +
+                '<p style="font-size:12px;color:#999;">' + escapeHtml((res && res.msg) || '该课节可能尚未生成回放或暂不可访问') + '</p>' +
+                '</div>';
+            setFooter(
+                '<button id="wqt-video-retry" style="padding:6px 16px;cursor:pointer;color:#fff;background:#722ed1;border:none;border-radius:4px;">重试</button>' +
+                '<button id="wqt-video-back" style="padding:6px 14px;cursor:pointer;color:#666;background:#fff;border:1px solid #d9d9d9;border-radius:4px;">返回</button>' +
+                '<button onclick="document.getElementById(\'wqt-close-btn\').click()" style="padding:6px 14px;cursor:pointer;color:#666;background:#f5f5f5;border:1px solid #d9d9d9;border-radius:4px;">关闭</button>'
+            );
+            document.getElementById('wqt-video-retry').onclick = startSingleVideoExtract;
+            document.getElementById('wqt-video-back').onclick = renderSingleTab;
+            return;
+        }
+
+        var titleLine = (res.courseTitle ? res.courseTitle + ' · ' : '') + (res.title || document.title.replace(/[_\-]\s*问渠学堂.*$/, '').trim());
+        var cards = '';
+        for (var i = 0; i < res.streams.length; i++) {
+            var st = res.streams[i];
+            var badgeColor = st.isLive ? '#fa8c16' : '#722ed1';
+            cards +=
+                '<div style="border:1px solid #f0f0f0;border-radius:8px;padding:12px;margin-bottom:10px;background:#fafafa;">' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:8px;">' +
+                '  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                '    <span style="padding:2px 8px;border-radius:4px;background:' + badgeColor + ';color:#fff;font-size:12px;font-weight:bold;">' + escapeHtml(st.format) + '</span>' +
+                '    <span style="font-weight:bold;color:#333;font-size:14px;">' + escapeHtml(st.label) + '</span>' +
+                '  </div>' +
+                '  <div style="display:flex;gap:6px;flex-shrink:0;">' +
+                '    <button class="wqt-copy-video-btn" data-vidx="' + i + '" style="padding:4px 12px;cursor:pointer;color:#fff;background:#722ed1;border:none;border-radius:4px;font-size:12px;">📋 复制直链</button>' +
+                (st.format === 'MP4'
+                    ? '<button class="wqt-dl-video-btn" data-vidx="' + i + '" style="padding:4px 12px;cursor:pointer;color:#fff;background:#52c41a;border:none;border-radius:4px;font-size:12px;">⬇️ 直接下载</button>'
+                    : '') +
+                '    <a href="' + escapeHtml(st.url) + '" target="_blank" rel="noreferrer" style="padding:4px 10px;color:#1890ff;background:#fff;border:1px solid #1890ff;border-radius:4px;font-size:12px;text-decoration:none;">▶️ 打开</a>' +
+                '  </div>' +
+                '</div>' +
+                '<input type="text" readonly class="wqt-video-url-input" data-vidx="' + i + '" value="' + escapeHtml(st.url) + '" ' +
+                '  style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #d9d9d9;border-radius:4px;font-size:12px;color:#555;background:#fff;font-family:Consolas,monospace;" />' +
+                '</div>';
+        }
+
+        var authTip = res.userInfo
+            ? '💡 直链已附带鉴权签名（约 2 小时有效，无需 Cookie），可直接粘贴至 IDM / aria2 / PotPlayer / 浏览器下载或播放。'
+            : '⚠️ 未读取到当前用户鉴权信息，若直链提示 500/403 请刷新页面后重试。';
+
+        contentArea.innerHTML =
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">' +
+            '<span style="font-weight:bold;color:#333;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🎬 ' + escapeHtml(titleLine) + '</span>' +
+            (res.duration ? '<span style="font-size:12px;color:#999;white-space:nowrap;">时长 ' + escapeHtml(res.duration) + '</span>' : '') +
+            '</div>' +
+            cards +
+            '<div style="font-size:12px;color:#888;line-height:1.6;padding:4px 2px;">' + authTip + '</div>';
+
+        setFooter(
+            '<span id="wqt-video-footer-msg" style="flex:1;font-size:13px;color:#52c41a;">✅ 共提取 ' + res.streams.length + ' 条视频直链</span>' +
+            '<button id="wqt-video-refresh" style="padding:6px 12px;cursor:pointer;color:#722ed1;background:#fff;border:1px solid #722ed1;border-radius:4px;font-size:13px;">🔄 刷新签名</button>' +
+            '<button id="wqt-video-back" style="padding:6px 14px;cursor:pointer;color:#666;background:#fff;border:1px solid #d9d9d9;border-radius:4px;font-size:13px;">← 返回</button>' +
+            '<button onclick="document.getElementById(\'wqt-close-btn\').click()" style="padding:6px 14px;cursor:pointer;color:#666;background:#f5f5f5;border:1px solid #d9d9d9;border-radius:4px;font-size:13px;">关闭</button>'
+        );
+
+        var copyBtns = contentArea.querySelectorAll('.wqt-copy-video-btn');
+        for (var ci = 0; ci < copyBtns.length; ci++) {
+            copyBtns[ci].onclick = function() {
+                var btn = this;
+                var idx = parseInt(btn.getAttribute('data-vidx'), 10);
+                var st = res.streams[idx];
+                if (!st) return;
+                copyTextToClipboard(st.url).then(function(ok) {
+                    btn.textContent = ok ? '✅ 已复制' : '⚠️ 请手动复制';
+                    setTimeout(function() { btn.textContent = '📋 复制直链'; }, 1800);
+                });
+            };
+        }
+
+        var dlBtns = contentArea.querySelectorAll('.wqt-dl-video-btn');
+        for (var di = 0; di < dlBtns.length; di++) {
+            dlBtns[di].onclick = function() {
+                var idx = parseInt(this.getAttribute('data-vidx'), 10);
+                var st = res.streams[idx];
+                if (!st) return;
+                var fname = makeVideoFilename(res.courseTitle, res.title, st.label, st.format, res.streams.length);
+                downloadUrlDirect(st.url, fname);
+                var msgEl = document.getElementById('wqt-video-footer-msg');
+                if (msgEl) msgEl.textContent = '⬇️ 已发起下载: ' + fname;
+            };
+        }
+
+        var urlInputs = contentArea.querySelectorAll('.wqt-video-url-input');
+        for (var uiIdx = 0; uiIdx < urlInputs.length; uiIdx++) {
+            urlInputs[uiIdx].onclick = function() { this.select(); };
+        }
+
+        document.getElementById('wqt-video-refresh').onclick = function() {
+            res.userInfo = resignStreams(res.streams);
+            renderSingleVideoResult(res);
+            var msgEl = document.getElementById('wqt-video-footer-msg');
+            if (msgEl) msgEl.textContent = '✅ 已刷新直链签名（新 2 小时有效期）';
+        };
+        document.getElementById('wqt-video-back').onclick = renderSingleTab;
+    }
+
+    async function batchExportVideos(lessonItems) {
+        var selected = getSelectedLessons(lessonItems);
+        if (selected.length === 0) { alert('请至少选择一节课。'); return; }
+
+        var valid = selected.filter(function(s) { return s.item.id; });
+        if (valid.length === 0) { alert('所选课节缺少 ID，无法提取视频直链。'); return; }
+
+        disableBatchButtons();
+        window.__wqt_batch_active = true;
+
+        var tasks = valid.map(function(s) {
+            return async function() {
+                updateBatchStatus(s.idx, '🔄 提取视频...', '#722ed1');
+                var label = s.item.sub_title || ('课节 #' + s.item.id);
+                var vRes = await fetchLessonVideos(courseId, s.item.id, false);
+                var count = vRes.streams ? vRes.streams.length : 0;
+                if (count > 0) {
+                    var hasMp4 = vRes.streams.some(function(x) { return x.format === 'MP4'; });
+                    updateBatchStatus(s.idx, (hasMp4 ? '✅ ' : '📡 ') + count + ' 条直链', hasMp4 ? '#52c41a' : '#fa8c16');
+                } else {
+                    updateBatchStatus(s.idx, '⚠️ ' + (vRes.msg || '无视频'), '#ff7875');
+                }
+                return {
+                    subId: s.item.id,
+                    label: label,
+                    teacher: s.item.lecturer_name || '',
+                    duration: vRes.duration || '',
+                    courseTitle: vRes.courseTitle || extractCourseName(),
+                    streams: vRes.streams || [],
+                    msg: vRes.msg || ''
+                };
+            };
+        });
+
+        var results = await runParallel(tasks, 1, function(done, total) {
+            setFooter('<span style="flex:1;font-size:13px;color:#722ed1;">⏳ 正在提取视频直链: ' + done + '/' + total + ' 节</span>');
+        });
+
+        window.__wqt_batch_active = false;
+        var courseTitle = (document.title || '问渠学堂课程').replace(/[_\-]\s*问渠学堂.*$/, '').trim();
+        renderBatchVideoResults(results, courseTitle, lessonItems);
+    }
+
+    function renderBatchVideoResults(results, courseTitle, lessonItems) {
+        var validResults = (results || []).filter(function(r) { return r && r.streams && r.streams.length > 0; });
+        var totalStreams = 0;
+        for (var i = 0; i < validResults.length; i++) totalStreams += validResults[i].streams.length;
+
+        if (validResults.length === 0) {
+            contentArea.innerHTML =
+                '<div style="text-align:center;padding:36px 20px;color:#ff4d4f;">' +
+                '<div style="font-size:36px;margin-bottom:10px;">🎬</div>' +
+                '<p style="font-size:15px;margin-bottom:6px;">所选课节均未提取到可用视频直链</p>' +
+                '<p style="font-size:12px;color:#999;">请确认课节已结束并生成回放，或刷新页面后重试</p></div>';
+            setFooter(
+                '<button id="wqt-bv-back" style="padding:6px 14px;cursor:pointer;color:#666;background:#fff;border:1px solid #d9d9d9;border-radius:4px;">← 返回列表</button>' +
+                '<button onclick="document.getElementById(\'wqt-close-btn\').click()" style="padding:6px 14px;cursor:pointer;color:#666;background:#f5f5f5;border:1px solid #d9d9d9;border-radius:4px;">关闭</button>'
+            );
+            document.getElementById('wqt-bv-back').onclick = function() { renderLessonList(lessonItems); };
+            return;
+        }
+
+        var rowsHtml = '';
+        for (var ri = 0; ri < validResults.length; ri++) {
+            var item = validResults[ri];
+            var streamLines = '';
+            for (var si = 0; si < item.streams.length; si++) {
+                var st = item.streams[si];
+                var badgeBg = st.isLive ? '#fa8c16' : '#722ed1';
+                streamLines +=
+                    '<div style="display:flex;align-items:center;gap:6px;margin-top:6px;">' +
+                    '<span style="padding:1px 6px;border-radius:3px;background:' + badgeBg + ';color:#fff;font-size:11px;white-space:nowrap;">' + escapeHtml(st.format) + '</span>' +
+                    '<span style="font-size:12px;color:#666;white-space:nowrap;">' + escapeHtml(st.label) + '</span>' +
+                    '<input type="text" readonly class="wqt-bv-input" value="' + escapeHtml(st.url) + '" ' +
+                    '  style="flex:1;min-width:0;padding:4px 6px;border:1px solid #e8e8e8;border-radius:4px;font-size:11px;color:#555;background:#fff;font-family:Consolas,monospace;" />' +
+                    '<button class="wqt-bv-copy" data-ri="' + ri + '" data-si="' + si + '" style="padding:3px 8px;cursor:pointer;color:#fff;background:#722ed1;border:none;border-radius:4px;font-size:11px;white-space:nowrap;">复制</button>' +
+                    (st.format === 'MP4'
+                        ? '<button class="wqt-bv-dl" data-ri="' + ri + '" data-si="' + si + '" style="padding:3px 8px;cursor:pointer;color:#fff;background:#52c41a;border:none;border-radius:4px;font-size:11px;white-space:nowrap;">下载</button>'
+                        : '') +
+                    '</div>';
+            }
+            rowsHtml +=
+                '<div style="padding:10px 12px;border-bottom:1px solid #f0f0f0;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+                '  <span style="font-weight:bold;color:#333;font-size:13px;">' + escapeHtml(item.label) +
+                (item.teacher ? ' <span style="font-weight:normal;color:#999;">— ' + escapeHtml(item.teacher) + '</span>' : '') + '</span>' +
+                (item.duration ? '<span style="font-size:11px;color:#999;white-space:nowrap;">' + escapeHtml(item.duration) + '</span>' : '') +
+                '</div>' +
+                streamLines +
+                '</div>';
+        }
+
+        contentArea.innerHTML =
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
+            '<span style="font-weight:bold;color:#333;">🎬 已提取 ' + validResults.length + ' 节课（共 ' + totalStreams + ' 条直链）</span>' +
+            '<span style="font-size:11px;color:#999;">已签名，约 2 小时有效</span>' +
+            '</div>' +
+            '<div style="max-height:310px;overflow-y:auto;border:1px solid #f0f0f0;border-radius:6px;background:#fff;">' +
+            rowsHtml +
+            '</div>' +
+            '<div style="margin-top:8px;font-size:12px;color:#888;">💡 「复制全部」可直接粘贴至 IDM 批量下载；「导出 aria2」可用 <code>aria2c -i 文件名.txt</code> 按课节名批量下载。</div>';
+
+        setFooter(
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;width:100%;">' +
+            '<button id="wqt-bv-back" style="padding:5px 10px;cursor:pointer;color:#666;background:#fff;border:1px solid #d9d9d9;border-radius:4px;font-size:12px;">← 返回列表</button>' +
+            '<button id="wqt-bv-refresh" style="padding:5px 10px;cursor:pointer;color:#722ed1;background:#fff;border:1px solid #722ed1;border-radius:4px;font-size:12px;">🔄 刷新签名</button>' +
+            '<span style="flex:1;"></span>' +
+            '<button id="wqt-bv-copy-all" style="padding:6px 12px;cursor:pointer;color:#fff;background:#722ed1;border:none;border-radius:4px;font-size:13px;font-weight:bold;">📋 复制全部</button>' +
+            '<button id="wqt-bv-export-txt" style="padding:6px 12px;cursor:pointer;color:#fff;background:#1890ff;border:none;border-radius:4px;font-size:13px;">📄 导出TXT</button>' +
+            '<button id="wqt-bv-export-aria2" style="padding:6px 12px;cursor:pointer;color:#fff;background:#52c41a;border:none;border-radius:4px;font-size:13px;">📦 导出aria2</button>' +
+            '<button onclick="document.getElementById(\'wqt-close-btn\').click()" style="padding:5px 10px;cursor:pointer;color:#666;background:#f5f5f5;border:1px solid #d9d9d9;border-radius:4px;font-size:12px;">关闭</button>' +
+            '</div>'
+        );
+
+        var inputs = contentArea.querySelectorAll('.wqt-bv-input');
+        for (var ii = 0; ii < inputs.length; ii++) {
+            inputs[ii].onclick = function() { this.select(); };
+        }
+
+        var copyBtns = contentArea.querySelectorAll('.wqt-bv-copy');
+        for (var cb = 0; cb < copyBtns.length; cb++) {
+            copyBtns[cb].onclick = function() {
+                var btn = this;
+                var ri = parseInt(btn.getAttribute('data-ri'), 10);
+                var si = parseInt(btn.getAttribute('data-si'), 10);
+                var st = validResults[ri] && validResults[ri].streams[si];
+                if (!st) return;
+                copyTextToClipboard(st.url).then(function(ok) {
+                    btn.textContent = ok ? '已复制' : '失败';
+                    setTimeout(function() { btn.textContent = '复制'; }, 1500);
+                });
+            };
+        }
+
+        var dlBtns = contentArea.querySelectorAll('.wqt-bv-dl');
+        for (var db = 0; db < dlBtns.length; db++) {
+            dlBtns[db].onclick = function() {
+                var ri = parseInt(this.getAttribute('data-ri'), 10);
+                var si = parseInt(this.getAttribute('data-si'), 10);
+                var item = validResults[ri];
+                var st = item && item.streams[si];
+                if (!st) return;
+                var fname = makeVideoFilename(courseTitle, item.label, st.label, st.format, item.streams.length);
+                downloadUrlDirect(st.url, fname);
+            };
+        }
+
+        document.getElementById('wqt-bv-copy-all').onclick = function() {
+            var btn = this;
+            var lines = validResults.map(function(r) { return r.streams[0].url; });
+            copyTextToClipboard(lines.join('\n')).then(function(ok) {
+                btn.textContent = ok ? '✅ 已复制 ' + lines.length + ' 条' : '⚠️ 复制失败';
+                setTimeout(function() { btn.textContent = '📋 复制全部'; }, 2000);
+            });
+        };
+
+        document.getElementById('wqt-bv-export-txt').onclick = function() {
+            var lines = ['# ' + courseTitle + ' — 视频直链列表（导出时间: ' + new Date().toLocaleString() + '）', ''];
+            for (var k = 0; k < validResults.length; k++) {
+                var it = validResults[k];
+                lines.push('【' + it.label + (it.teacher ? ' — ' + it.teacher : '') + (it.duration ? ' (' + it.duration + ')' : '') + '】');
+                for (var s = 0; s < it.streams.length; s++) {
+                    lines.push('  [' + it.streams[s].format + ' / ' + it.streams[s].label + '] ' + it.streams[s].url);
+                }
+                lines.push('');
+            }
+            var safeName = courseTitle.replace(/[\\/:*?"<>|]/g, '_').substring(0, 80) + '_视频直链.txt';
+            var blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/plain;charset=utf-8' });
+            triggerDownload(blob, safeName);
+        };
+
+        document.getElementById('wqt-bv-export-aria2').onclick = function() {
+            var lines = [];
+            for (var k = 0; k < validResults.length; k++) {
+                var it = validResults[k];
+                var primary = it.streams[0];
+                if (!primary) continue;
+                var fname = makeVideoFilename(courseTitle, it.label, primary.label, primary.format, 1);
+                lines.push(primary.url);
+                lines.push('  out=' + fname);
+            }
+            var safeName = courseTitle.replace(/[\\/:*?"<>|]/g, '_').substring(0, 80) + '_aria2.txt';
+            var blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
+            triggerDownload(blob, safeName);
+        };
+
+        document.getElementById('wqt-bv-refresh').onclick = function() {
+            for (var k = 0; k < validResults.length; k++) {
+                resignStreams(validResults[k].streams);
+            }
+            renderBatchVideoResults(validResults, courseTitle, lessonItems);
+        };
+
+        document.getElementById('wqt-bv-back').onclick = function() {
+            renderLessonList(lessonItems);
+        };
+    }
+
     function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
 
     
@@ -1172,7 +2067,7 @@
         var imgs = doc.querySelectorAll('img[data-src*="/ppt/"]');
         var urlSet = {};
         for (var i = 0; i < imgs.length; i++) {
-            var src = imgs[i].getAttribute('data-src');
+            var src = normalizeWqxtUrl(imgs[i].getAttribute('data-src'));
             if (src && /\/ppt\/.*\.jpg$/.test(src)) { urlSet[src] = true; }
         }
         var urls = Object.keys(urlSet);
@@ -1473,10 +2368,12 @@
             '<span style="flex:1;"></span>' +
             '<button id="wqt-toggle-all" style="padding:5px 12px;cursor:pointer;color:#666;' +
             'background:#fff;border:1px solid #d9d9d9;border-radius:4px;font-size:13px;">反选</button>' +
-            '<button id="wqt-batch-ppt" style="padding:7px 16px;cursor:pointer;color:#fff;' +
-            'background:#1890ff;border:none;border-radius:4px;font-size:14px;font-weight:bold;">📄 导出PPT</button>' +
-            '<button id="wqt-batch-notes-btn" style="padding:7px 16px;cursor:pointer;color:#fff;' +
-            'background:#fa8c16;border:none;border-radius:4px;font-size:14px;font-weight:bold;">📝 导出笔记</button>' +
+            '<button id="wqt-batch-ppt" style="padding:7px 14px;cursor:pointer;color:#fff;' +
+            'background:#1890ff;border:none;border-radius:4px;font-size:13px;font-weight:bold;">📄 导出PPT</button>' +
+            '<button id="wqt-batch-video-btn" style="padding:7px 14px;cursor:pointer;color:#fff;' +
+            'background:#722ed1;border:none;border-radius:4px;font-size:13px;font-weight:bold;">🎬 视频直链</button>' +
+            '<button id="wqt-batch-notes-btn" style="padding:7px 14px;cursor:pointer;color:#fff;' +
+            'background:#fa8c16;border:none;border-radius:4px;font-size:13px;font-weight:bold;">📝 导出笔记</button>' +
             '<button id="wqt-cancel-batch" style="padding:5px 12px;cursor:pointer;color:#666;' +
             'background:#fff;border:1px solid #d9d9d9;border-radius:4px;font-size:13px;">关闭</button>' +
             '</div>'
@@ -1521,6 +2418,10 @@
             batchExportPpt(lessonItems);
         };
 
+        document.getElementById('wqt-batch-video-btn').onclick = function() {
+            batchExportVideos(lessonItems);
+        };
+
         document.getElementById('wqt-batch-notes-btn').onclick = function() {
             batchExportNotes(lessonItems);
         };
@@ -1549,19 +2450,20 @@
         return new Promise(function(resolve) {
             function next() {
                 while (running < concurrency && cursor < tasks.length && window.__wqt_batch_active) {
-                    var i = cursor++;
-                    running++;
-                    tasks[i]().then(function(r) {
-                        results[i] = r;
-                        done++;
-                        if (onProgress) onProgress(done, tasks.length);
-                        running--;
-                        if (done >= tasks.length || !window.__wqt_batch_active) {
-                            resolve(results);
-                        } else {
-                            next();
-                        }
-                    });
+                    (function(idx) {
+                        running++;
+                        tasks[idx]().then(function(r) {
+                            results[idx] = r;
+                            done++;
+                            if (onProgress) onProgress(done, tasks.length);
+                            running--;
+                            if (done >= tasks.length || !window.__wqt_batch_active) {
+                                resolve(results);
+                            } else {
+                                next();
+                            }
+                        });
+                    })(cursor++);
                 }
                 if (cursor >= tasks.length && running === 0) resolve(results);
             }
@@ -1704,13 +2606,14 @@
 
     var pendingTarget = null;
     var autoClickerTimer = null;
+    var clickerCollectedMap = {};
 
     
     function extractPptFromCurrentPage(alreadyTriedClick) {
         var imgs = document.querySelectorAll('img[data-src*="/ppt/"]');
         var urlSet = {};
         for (var i = 0; i < imgs.length; i++) {
-            var src = imgs[i].getAttribute('data-src');
+            var src = normalizeWqxtUrl(imgs[i].getAttribute('data-src'));
             if (src && /\/ppt\/.*\.jpg$/.test(src)) { urlSet[src] = true; }
         }
         var urls = Object.keys(urlSet);
@@ -1746,15 +2649,20 @@
 
     function getPptUrls() {
         var allResources = window.performance.getEntriesByType('resource').map(function(r) { return r.name; });
-        var urls = allResources.filter(function(url) {
-            return url.indexOf('/ppt/') !== -1 && /\/(\d+)\.jpg$/.test(url);
-        });
-        var unique = [];
-        var seen = {};
-        for (var i = 0; i < urls.length; i++) {
-            if (!seen[urls[i]]) { seen[urls[i]] = true; unique.push(urls[i]); }
+        for (var i = 0; i < allResources.length; i++) {
+            var url = normalizeWqxtUrl(allResources[i]);
+            if (url.indexOf('/ppt/') !== -1 && /\/(\d+)\.jpg$/.test(url)) {
+                clickerCollectedMap[url] = true;
+            }
         }
-        return unique;
+        var domImgs = document.querySelectorAll('img[src*="/ppt/"], img[data-src*="/ppt/"]');
+        for (var j = 0; j < domImgs.length; j++) {
+            var s1 = normalizeWqxtUrl(domImgs[j].getAttribute('src'));
+            var s2 = normalizeWqxtUrl(domImgs[j].getAttribute('data-src'));
+            if (s1 && s1.indexOf('/ppt/') !== -1 && /\/(\d+)\.jpg$/.test(s1)) clickerCollectedMap[s1] = true;
+            if (s2 && s2.indexOf('/ppt/') !== -1 && /\/(\d+)\.jpg$/.test(s2)) clickerCollectedMap[s2] = true;
+        }
+        return Object.keys(clickerCollectedMap);
     }
 
     function clickHandler(e) {
@@ -1778,6 +2686,10 @@
     }
 
     function startAutoClicker(nextBtn) {
+        if (window.performance && window.performance.setResourceTimingBufferSize) {
+            try { window.performance.setResourceTimingBufferSize(5000); } catch (e) {}
+        }
+        clickerCollectedMap = {};
         var currentCount = getPptUrls().length;
         var lastCount = currentCount;
         var idleTicks = 0;
@@ -1948,12 +2860,15 @@
             '<div style="text-align:center;padding:20px 0;">' +
             '<div style="font-size:40px;margin-bottom:16px;">📄</div>' +
             '<p style="font-size:16px;margin-bottom:24px;color:#333;">选择导出内容</p>' +
-            '<div style="display:flex;gap:16px;justify-content:center;">' +
-            '<button id="wqt-single-ppt" style="padding:16px 32px;cursor:pointer;color:#fff;' +
-            'background:#1890ff;border:none;border-radius:8px;font-size:18px;font-weight:bold;">' +
+            '<div style="display:flex;gap:14px;justify-content:center;flex-wrap:wrap;">' +
+            '<button id="wqt-single-ppt" style="padding:14px 24px;cursor:pointer;color:#fff;' +
+            'background:#1890ff;border:none;border-radius:8px;font-size:16px;font-weight:bold;">' +
             '📄 导出PPT</button>' +
-            '<button id="wqt-single-notes" style="padding:16px 32px;cursor:pointer;color:#fff;' +
-            'background:#fa8c16;border:none;border-radius:8px;font-size:18px;font-weight:bold;">' +
+            '<button id="wqt-single-video" style="padding:14px 24px;cursor:pointer;color:#fff;' +
+            'background:#722ed1;border:none;border-radius:8px;font-size:16px;font-weight:bold;">' +
+            '🎬 视频直链</button>' +
+            '<button id="wqt-single-notes" style="padding:14px 24px;cursor:pointer;color:#fff;' +
+            'background:#fa8c16;border:none;border-radius:8px;font-size:16px;font-weight:bold;">' +
             '📝 导出笔记</button>' +
             '</div>' +
             '<div style="margin-top:20px;font-size:12px;color:#999;">' +
@@ -1969,6 +2884,9 @@
         document.getElementById('wqt-single-ppt').onclick = function() {
             if (method === 'silent') startSilentMode();
             else startClickerMode();
+        };
+        document.getElementById('wqt-single-video').onclick = function() {
+            startSingleVideoExtract();
         };
         document.getElementById('wqt-single-notes').onclick = function() {
             

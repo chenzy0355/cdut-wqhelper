@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "cdut-wqhelper",
-  "version": "3.0.0",
-  "description": "成都理工大学问渠学堂助手 — 课件PPT导出/课堂笔记提取/课程列表",
+  "version": "3.1.0",
+  "description": "成都理工大学问渠学堂助手 — 课件PPT导出/视频直链提取/课堂笔记提取/课程列表",
   "author": "chenzy0355@gmail.com",
   "permissions": [
     "activeTab",
@@ -12,6 +12,9 @@
   "host_permissions": [
     "*://classroom.wqxt.cdut.edu.cn/*",
     "*://video.wqxt.cdut.edu.cn/*",
+    "*://resource.wqxt.cdut.edu.cn/*",
+    "*://play.wqxt.cdut.edu.cn/*",
+    "*://livepgc.wqxt.cdut.edu.cn/*",
     "*://yjapi.wqxt.cdut.edu.cn/*",
     "*://education.wqxt.cdut.edu.cn/*",
     "*://wqxt.cdut.edu.cn/*"
